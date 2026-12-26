@@ -11,7 +11,7 @@ Developer documentation is available here [https://gofs.dev](https://gofs.dev).
 
 ## Installation
 
-With Go 1.23 or greater installed, run:
+With Go 1.27.5 or greater installed, run:
 
 ```bash
 go install github.com/gofs-cli/gofs@latest
@@ -38,4 +38,6 @@ In development but used in production at one of europe's largest tech companies.
 
 ## Using generated templates
 
-The template includes several modules that are optional and should be deleted to reduce build size. For example we include a postgres connector and a cloudsql connector for convenience, but you should likely only need one of them.
+The template includes several modules that are optional and should be deleted to
+reduce build size. For example we include a postgres connector and a cloudsql
+connector for convenience, but you should likely only need one of them.
