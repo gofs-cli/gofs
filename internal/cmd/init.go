@@ -1,16 +1,11 @@
 package cmd
 
 import (
-	"embed"
 	"flag"
 	"fmt"
 	"os"
 
-	azureTemplate "github.com/gofs-cli/azure-app-template"
-	defaultTemplate "github.com/gofs-cli/template"
-
 	"github.com/gofs-cli/gofs/internal/gen"
-	fsTemplate "github.com/gofs-cli/gofs/templates/fs-app"
 )
 
 const initUsage = `usage: gofs init [module-name] [dir]
@@ -22,30 +17,39 @@ The module name should be a go module name, e.g. "github.com/user/module".
 
 flags:
   -template
-    Name of the template to use for the project. By default this will ues the basic bare bones template.
+    Name of the template to use for the project. By default this will use the basic bare bones template.
 
     Available names:
+      - default
+          A server-rendered app using the Go standard library and web standards.
       - azure
           This template creates an app suitable for deployment to azure apps and expects azure auth tokens from Entra ID
-      - fs
-          This template creates an app for general apps using daisyUI/Tailwind/htmx/alpinejs/Go.
 
+    Alternatively provide the go module path of a template, the template must be a go module
+          Make sure you set GOPRIVATE for private repos in your org
+	      go env -w GOPRIVATE='github.com/myorg/*'
 
 Example:
   gofs init mymodule
   gofs init mymodule /path/to/dir
   gofs init -template=azure mymodule
   gofs init -template=azure mymodule /path/to/dir
+  gofs init -template=github.com/myorg/mytemplate mymodule
 
 `
 
 func init() {
 	Gofs.AddCmd(Command{
 		Name:  "init",
-		Short: "initialize a new gofs mdodule",
+		Short: "initialize a new gofs module",
 		Long:  initUsage,
 		Cmd:   cmdInit,
 	})
+}
+
+var templates = map[string]string{
+	"default": "github.com/gofs-cli/template",
+	"azure":   "github.com/gofs-cli/azure-app-template",
 }
 
 func cmdInit() {
@@ -61,10 +65,8 @@ func cmdInit() {
 		os.Exit(1)
 	}
 
-	fmt.Println("using template: ", template)
 	moduleName := ""
 	dir := ""
-
 	switch fs.NArg() {
 	case 0:
 		fmt.Println("init: missing module name")
@@ -86,23 +88,21 @@ func cmdInit() {
 		return
 	}
 
-	var selectedTemplate embed.FS
-	var templateModuleName string
-	switch template {
-	case "fse":
-		templateModuleName = fsTemplate.ModuleName
-		selectedTemplate = fsTemplate.Folder
-	case "azure":
-		templateModuleName = azureTemplate.ModuleName
-		selectedTemplate = azureTemplate.Folder
-	default:
-		templateModuleName = defaultTemplate.ModuleName
-		selectedTemplate = defaultTemplate.Folder
+	templateUrl, ok := templates[template]
+	if !ok {
+		// if its not a named template assume we've been given a url
+		templateUrl = template
 	}
-	parser, err := gen.NewParser(dir, templateModuleName, moduleName, selectedTemplate)
+	src, version, err := gen.Download(templateUrl)
 	if err != nil {
-		os.Stderr.WriteString("init: error creating parser: " + err.Error() + "\n")
+		os.Stderr.WriteString("error downloading template: " + err.Error() + "\n")
 		os.Exit(1)
 	}
-	parser.Parse()
+
+	fmt.Println("using template: ", templateUrl)
+	if err := gen.Create(dir, os.DirFS(src), templateUrl, moduleName); err != nil {
+		os.Stderr.WriteString("error creating module: " + err.Error() + "\n")
+		os.Exit(1)
+	}
+	fmt.Printf("created %s from %s %s\n", moduleName, templateUrl, version)
 }

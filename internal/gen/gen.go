@@ -1,228 +1,127 @@
 package gen
 
 import (
-	"embed"
+	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/format"
-	"go/parser"
-	"go/token"
-	"io"
 	"io/fs"
 	"os"
+	"os/exec"
+	"path"
 	"path/filepath"
-	"strconv"
 	"strings"
-
-	templParser "github.com/a-h/templ/parser/v2"
-	"golang.org/x/mod/modfile"
-	"golang.org/x/tools/go/ast/astutil"
-
-	"github.com/gofs-cli/gofs/internal/vscode"
 )
 
-type Parser struct {
-	// DirPath is the path to the folder to parse.
-	// This should be a directory containing the go files to parse.
-	DirPath        string
-	CurrentModName string
-	NewModName     string
-	Template       embed.FS
-	TemplateRoot   string
-}
-
-func NewParser(dirPath, defaultModuleName, newModuleName string, template embed.FS) (*Parser, error) {
-	// Return an error if the directory is already contains a .gofs folder. Do not overwrite.
-	if _, err := os.Stat(filepath.Join(dirPath, ".gofs")); !os.IsNotExist(err) {
-		return nil, errors.New("gofs already initialized")
+func Download(module string) (dir, version string, err error) {
+	cmd := exec.Command("go", "mod", "download", "-json", module+"@latest")
+	cmd.Dir = os.TempDir() // ignore any go.mod or go.work in the current directory
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	out, runErr := cmd.Output()
+	if errors.Is(runErr, exec.ErrNotFound) {
+		return "", "", errors.New("the go command was not found, install it from https://go.dev/dl")
 	}
 
-	// If the directory already contains a go module, only create the .gofs folder. Do not overwrite the go module.
-	if _, err := os.Stat(filepath.Join(dirPath, "go.mod")); !os.IsNotExist(err) {
-		return &Parser{
-			DirPath:        dirPath,
-			CurrentModName: defaultModuleName,
-			NewModName:     newModuleName,
-			Template:       template,
-			TemplateRoot:   ".gofs",
-		}, nil
+	// On failure the go command still prints JSON, with the reason in Error.
+	var mod struct{ Dir, Version, Error string }
+	jsonErr := json.Unmarshal(out, &mod)
+	switch {
+	case mod.Error != "":
+		return "", "", fmt.Errorf("downloading template: %s", mod.Error)
+	case runErr != nil:
+		return "", "", fmt.Errorf("downloading template: %w: %s", runErr, stderr.String())
+	case jsonErr != nil:
+		return "", "", fmt.Errorf("downloading template: %w", jsonErr)
 	}
-
-	return &Parser{
-		DirPath:        dirPath,
-		CurrentModName: defaultModuleName,
-		NewModName:     newModuleName,
-		Template:       template,
-		TemplateRoot:   ".",
-	}, nil
+	return mod.Dir, mod.Version, nil
 }
 
-func (p *Parser) copyFile(path string, src fs.File) error {
-	dst, err := os.Create(filepath.Join(p.DirPath, path))
+func Create(dir string, src fs.FS, oldModule, newModule string) error {
+	goMod, err := renameModule(src, newModule)
 	if err != nil {
 		return err
 	}
-	defer dst.Close()
 
-	_, err = io.Copy(dst, src)
-	return err
-}
-
-func (p *Parser) Parse() error {
-	return fs.WalkDir(p.Template, p.TemplateRoot, func(path string, d fs.DirEntry, err error) error {
+	var files []string
+	err = fs.WalkDir(src, ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-
-		if d.IsDir() {
-			err := os.MkdirAll(filepath.Join(p.DirPath, path), 0o777)
-			if err != nil {
-				return err
-			}
-		} else {
-			src, err := p.Template.Open(path)
-			if err != nil {
-				return err
-			}
-			defer src.Close()
-
-			switch {
-			case strings.HasSuffix(path, ".mod"):
-				err := p.updateMod(path, src, p.NewModName)
-				if err != nil {
-					return err
-				}
-			case path == "folder.go":
-				// skip folder.go
-			case strings.HasSuffix(path, ".go"):
-				err := p.updateFile(path, src, p.CurrentModName, p.NewModName)
-				if err != nil {
-					return err
-				}
-			case strings.HasSuffix(path, ".templ"):
-				err := p.updateTempl(path, src)
-				if err != nil {
-					return err
-				}
-			case path == ".vscode/settings.json":
-				err := p.updateVscodeSettings(path, src)
-				if err != nil {
-					return err
-				}
-			case path == "scripts/air_build.sh":
-				err = p.copyFile(path, src)
-				if err != nil {
-					return err
-				}
-				os.Chmod(filepath.Join(p.DirPath, path), 0o755)
-			default:
-				err = p.copyFile(path, src)
-				if err != nil {
-					return err
-				}
-			}
+		// folder.go embedded the template in older versions of gofs.
+		if d.IsDir() || name == "folder.go" {
+			return nil
 		}
+		if _, err := os.Lstat(filepath.Join(dir, name)); err == nil {
+			return fmt.Errorf("%s already exists in %s", name, dir)
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		files = append(files, name)
 		return nil
 	})
-}
-
-func (p *Parser) updateMod(path string, src fs.File, modName string) error {
-	bytes, err := io.ReadAll(src)
 	if err != nil {
 		return err
 	}
 
-	file, err := modfile.Parse(path, bytes, nil)
-	if err != nil {
-		return err
-	}
-	file.AddModuleStmt(modName)
-
-	newBytes := modfile.Format(file.Syntax)
-	return os.WriteFile(filepath.Join(p.DirPath, path), newBytes, 0o644)
-}
-
-func (p *Parser) updateFile(path string, src fs.File, oldModName, newModName string) error {
-	fset := token.NewFileSet()
-	bytes, err := io.ReadAll(src)
-	if err != nil {
-		return err
-	}
-	file, err := parser.ParseFile(fset, "", bytes, parser.ParseComments)
-	if err != nil {
-		return err
-	}
-
-	imports := astutil.Imports(fset, file)
-	for _, para := range imports {
-		for _, imp := range para {
-			oldPath, err := strconv.Unquote(imp.Path.Value)
+	for _, name := range files {
+		b, err := fs.ReadFile(src, name)
+		if err != nil {
+			return err
+		}
+		mode := fs.FileMode(0o644)
+		switch path.Ext(name) {
+		case ".go":
+			// Formatting sorts the imports, whose order depends on the module name.
+			b, err = format.Source(renameImports(b, oldModule, newModule))
 			if err != nil {
-				return err
+				return fmt.Errorf("%s: %w", name, err)
 			}
-			if strings.Contains(oldPath, oldModName) {
-				newPath := strings.Replace(oldPath, oldModName, newModName, 1)
-				rewritten := astutil.RewriteImport(fset, file, oldPath, newPath)
-				if !rewritten {
-					return err
-				}
-			}
+		case ".sh":
+			mode = 0o755 // modules do not keep the executable bit
+		}
+		if name == "go.mod" {
+			b = goMod
+		}
+
+		dst := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(dst, b, mode); err != nil {
+			return err
 		}
 	}
-
-	dst, err := os.Create(filepath.Join(p.DirPath, path))
-	if err != nil {
-		return err
-	}
-	defer dst.Close()
-
-	return format.Node(dst, fset, file)
+	return nil
 }
 
-func (p *Parser) updateVscodeSettings(path string, src fs.File) error {
-	set := vscode.Settings{}
-	err := json.NewDecoder(src).Decode(&set)
-	if err != nil {
-		return err
-	}
-	set.SetGopls(vscode.Gopls{
-		FormattingLocal:   p.NewModName,
-		FormattingGofumpt: true,
-		BuildBuildFlags:   []string{"-tags=unit,gendata"},
-	})
-	dst, err := os.Create(filepath.Join(p.DirPath, path))
-	if err != nil {
-		return err
-	}
-	defer dst.Close()
-	enc := json.NewEncoder(dst)
-	enc.SetIndent("", "  ")
-	return enc.Encode(set)
+func renameImports(b []byte, oldModule, newModule string) []byte {
+	return []byte(strings.NewReplacer(
+		`"`+oldModule+`"`, `"`+newModule+`"`,
+		`"`+oldModule+`/`, `"`+newModule+`/`,
+	).Replace(string(b)))
 }
 
-func (p *Parser) updateTempl(path string, file fs.File) error {
-	b, err := io.ReadAll(file)
+func renameModule(src fs.FS, module string) ([]byte, error) {
+	b, err := fs.ReadFile(src, "go.mod")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	t, err := templParser.ParseString(string(b))
+	tmp, err := os.MkdirTemp("", "gofs")
 	if err != nil {
-		return err
+		return nil, err
 	}
-	for i, n := range t.Nodes {
-		switch n := n.(type) {
-		case *templParser.TemplateFileGoExpression:
-			if strings.HasPrefix(n.Expression.Value, "import") {
-				node := n
-				node.Expression.Value = strings.ReplaceAll(node.Expression.Value, p.CurrentModName, p.NewModName)
-				t.Nodes[i] = node
-			}
-		}
+	defer os.RemoveAll(tmp)
+
+	file := filepath.Join(tmp, "go.mod")
+	if err := os.WriteFile(file, b, 0o644); err != nil {
+		return nil, err
 	}
-	dst, err := os.Create(filepath.Join(p.DirPath, path))
-	if err != nil {
-		return err
+	cmd := exec.Command("go", "mod", "edit", "-module="+module, file)
+	cmd.Dir = tmp
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("setting module name: %s", bytes.TrimSpace(out))
 	}
-	defer dst.Close()
-	return t.Write(dst)
+	return os.ReadFile(file)
 }
